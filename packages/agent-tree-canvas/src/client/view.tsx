@@ -21,6 +21,11 @@ import type { CanvasViewport } from './zoom.ts'
 import type { CanvasNavigation } from './navigation.ts'
 import css from './view.module.css'
 
+/** Give a generated card time to render its content before its measured size is trusted. */
+const AUTO_LAYOUT_SETTLE_MS = 200
+/** Never postpone a generated-tree reflow beyond this, even if content keeps resizing. */
+const AUTO_LAYOUT_DEADLINE_MS = 1600
+
 type Face = InjectFace<CanvasFace> & PropsLocale<'agentTreeCanvas'>
 type PageProps = PropsRuntime<'main'> & Face & PropsRenderSlots<'agent-tree-canvas.node'> & {
   readonly bindNavigation: (element: HTMLElement, actions: CanvasNavigation) => () => void
@@ -124,7 +129,7 @@ const CanvasScene = memo(function CanvasScene({ canvasId, nodes, sizes, appearan
 
 /** Pan and zoom a canvas; conversation scrolling and text selection remain local to cards. */
 export function CanvasPage(props: PageProps) {
-  const { useCanvas, t, renderSlot, bindNavigation } = props
+  const { useCanvas, t, renderSlot, bindNavigation, arrange } = props
   const { canvases, activeId, loading, failed, busy, viewportTarget, quoteChoices, fitRequest, mapping, summaryOnly: summaryCanvases, summaries } = useCanvas(state => state)
   const canvas = canvases.find(value => value.id === activeId)
   const summaryOnly = activeId !== null && summaryCanvases.includes(activeId)
@@ -161,7 +166,67 @@ export function CanvasPage(props: PageProps) {
   const displayedNodes = useMemo(() => compactNodes.map(node =>
     !summaryOnly && movement?.canvasId === activeId && movement.sessionId === node.sessionId
       ? { ...node, x: movement.x, y: movement.y } : node), [compactNodes, movement, activeId, summaryOnly])
-  const [viewport, setViewport] = useState({ x: 0, y: 0, scale: 1 })
+  const [viewport, applyViewport] = useState<CanvasViewport>({ x: 0, y: 0, scale: 1 })
+  // A gesture must track the pointer exactly; a navigation should glide instead.
+  const [motion, setMotion] = useState<'instant' | 'smooth'>('instant')
+  const setViewport = useCallback((next: CanvasViewport | ((value: CanvasViewport) => CanvasViewport),
+    mode: 'instant' | 'smooth' = 'instant') => { setMotion(mode); applyViewport(next) }, [])
+  // A generated or removed node reflows the tree automatically; an already-saved layout stays untouched on load.
+  const autoLayout = useRef<{ canvasId: CanvasId | null; structure: string } | null>(null)
+  const autoLayoutPending = useRef(false)
+  const autoLayoutDeadline = useRef(0)
+  const layoutWriting = useRef(false)
+  const deferredViewport = useRef<number | null>(null)
+  const [layoutEpoch, setLayoutEpoch] = useState(0)
+  useLayoutEffect(() => {
+    if (canvas === undefined) {
+      autoLayout.current = null; autoLayoutPending.current = false; layoutWriting.current = false
+      return
+    }
+    const structure = canvas.nodes.map(node => `${node.sessionId}>${node.parentId ?? ''}`).join(',')
+    const previous = autoLayout.current
+    if (previous === null || previous.canvasId !== canvas.id) {
+      autoLayout.current = { canvasId: canvas.id, structure }
+      autoLayoutPending.current = false
+      return
+    }
+    if (previous.structure !== structure) {
+      previous.structure = structure
+      autoLayoutPending.current = !summaryOnly
+      autoLayoutDeadline.current = Date.now() + AUTO_LAYOUT_DEADLINE_MS
+    }
+    // Wait until every new card keeps its rendered size, so the reflow uses final widths and heights.
+    if (!autoLayoutPending.current || summaryOnly || !layoutReady) {
+      // Release a camera request that was waiting for a reflow that will not happen.
+      if ((!autoLayoutPending.current || summaryOnly) && !layoutWriting.current && deferredViewport.current !== null) {
+        setLayoutEpoch(value => value + 1)
+      }
+      return
+    }
+    const commit = (): void => {
+      if (!autoLayoutPending.current) return
+      autoLayoutPending.current = false
+      const positions = treeLayout(measuredNodes)
+      const current = new Map(canvas.nodes.map(node => [node.sessionId, node]))
+      const moved = positions.some((point) => {
+        const node = current.get(point.sessionId)
+        return node !== undefined && (Math.abs(node.x - point.x) > 0.5 || Math.abs(node.y - point.y) > 0.5)
+      })
+      if (!moved) {
+        if (deferredViewport.current !== null) setLayoutEpoch(value => value + 1)
+        return
+      }
+      layoutWriting.current = true
+      // A navigation requested meanwhile must wait, then target the reflowed position.
+      void arrange(canvas.id, positions).finally(() => {
+        layoutWriting.current = false
+        setLayoutEpoch(value => value + 1)
+      })
+    }
+    if (Date.now() >= autoLayoutDeadline.current) { commit(); return }
+    const timer = setTimeout(commit, AUTO_LAYOUT_SETTLE_MS)
+    return () => { clearTimeout(timer) }
+  }, [canvas, summaryOnly, layoutReady, measuredNodes, arrange])
   const [focus, setFocus] = useState<{ sessionId: SessionId; previous: CanvasViewport } | null>(null)
   const [editingName, setEditingName] = useState(false)
   const [zoomMenu, setZoomMenu] = useState(false)
@@ -178,14 +243,14 @@ export function CanvasPage(props: PageProps) {
       zoom: (factor, anchor) => { setViewport(value => zoomAt(value, value.scale * factor, anchor)) },
       pan: (x, y) => { setViewport(value => ({ ...value, x: value.x + x, y: value.y + y })) },
       step: (direction) => { setViewport(value => zoomAt(value, stepZoom(value.scale, direction),
-        { x: element.clientWidth / 2, y: element.clientHeight / 2 })) },
-      actualSize: () => { setViewport(value => zoomAt(value, 1, { x: element.clientWidth / 2, y: element.clientHeight / 2 })) },
+        { x: element.clientWidth / 2, y: element.clientHeight / 2 }), 'smooth') },
+      actualSize: () => { setViewport(value => zoomAt(value, 1, { x: element.clientWidth / 2, y: element.clientHeight / 2 }), 'smooth') },
     })
   }, [bindNavigation])
   useLayoutEffect(() => {
     if (summaryView.current !== null && summaryView.current.canvasId !== activeId) summaryView.current = null
     if (!summaryOnly) {
-      if (summaryView.current !== null) { setViewport(summaryView.current.previous); summaryView.current = null; setFocus(null) }
+      if (summaryView.current !== null) { setViewport(summaryView.current.previous, 'smooth'); summaryView.current = null; setFocus(null) }
       return
     }
     summaryView.current ??= { canvasId: activeId, previous: viewport, fitted: false }
@@ -199,7 +264,7 @@ export function CanvasPage(props: PageProps) {
     if (layoutReady && measured && canvas.nodes.every(node => summaries[node.sessionId] !== undefined)) {
       if (requested && fitRequest !== null) fittedRequest.current = fitRequest.request
       summaryView.current.fitted = true
-      setViewport(fitCanvas(element)); setFocus(null)
+      setViewport(fitCanvas(element), 'smooth'); setFocus(null)
     }
   }, [activeId, summaryOnly, layoutReady, compactNodes, canvas?.nodes, summaries, viewport, measurements, fitRequest])
   const select = (id: CanvasId): void => {
@@ -207,7 +272,7 @@ export function CanvasPage(props: PageProps) {
   }
   const focusNode = useCallback((sessionId: SessionId, toggle = true): void => {
     const { viewport, focus } = currentView.current
-    if (toggle && focus?.sessionId === sessionId) { setViewport(focus.previous); setFocus(null); return }
+    if (toggle && focus?.sessionId === sessionId) { setViewport(focus.previous, 'smooth'); setFocus(null); return }
     const element = viewportRef.current
     const card = element?.querySelector<HTMLElement>(`[data-canvas-session="${CSS.escape(sessionId)}"]`)
     if (element == null || card == null) return
@@ -215,11 +280,16 @@ export function CanvasPage(props: PageProps) {
       (element.clientWidth - 48) / card.offsetWidth, (element.clientHeight - 80) / card.offsetHeight))
     setFocus({ sessionId, previous: focus?.previous ?? viewport })
     setViewport({ scale, x: (element.clientWidth - card.offsetWidth * scale) / 2 - card.offsetLeft * scale,
-      y: (element.clientHeight - card.offsetHeight * scale) / 2 - card.offsetTop * scale })
+      y: (element.clientHeight - card.offsetHeight * scale) / 2 - card.offsetTop * scale }, 'smooth')
   }, [])
   useLayoutEffect(() => {
     const element = viewportRef.current
     if (viewportTarget === null || element === null) return
+    if (deferredViewport.current !== viewportTarget.request && (autoLayoutPending.current || layoutWriting.current)) {
+      deferredViewport.current = viewportTarget.request
+      return
+    }
+    deferredViewport.current = null
     if (viewportTarget.focus) { focusNode(viewportTarget.sessionId, false); return }
     const card = element.querySelector<HTMLElement>(`[data-canvas-session="${CSS.escape(viewportTarget.sessionId)}"]`)
     if (card === null) return
@@ -227,13 +297,13 @@ export function CanvasPage(props: PageProps) {
     setViewport(value => ({ ...value,
       x: (element.clientWidth - card.offsetWidth * value.scale) / 2 - card.offsetLeft * value.scale,
       y: Math.max(0, (element.clientHeight - card.offsetHeight * value.scale) / 2) - card.offsetTop * value.scale,
-    }))
-  }, [activeId, viewportTarget, focusNode])
+    }), 'smooth')
+  }, [activeId, viewportTarget, focusNode, layoutEpoch])
   const zoom = (scale: number): void => {
     const element = viewportRef.current
     if (element === null) return
     const center = { x: element.clientWidth / 2, y: element.clientHeight / 2 }
-    setViewport(value => zoomAt(value, scale, center))
+    setViewport(value => zoomAt(value, scale, center), 'smooth')
   }
   return <section className={css.page} data-agent-tree-canvas="">
     <header className={css.toolbar}>
@@ -253,8 +323,8 @@ export function CanvasPage(props: PageProps) {
         <Button size="sm" disabled={busy} onClick={() => { props.setMode(canvas.id, 'chat') }}>{t('allChat')}</Button>
         <Button size="sm" disabled={busy} onClick={() => { props.setMode(canvas.id, 'summary') }}>{t('allSummary')}</Button>
         <Button size="sm" disabled={busy || !layoutReady} onClick={() => {
-          if (summaryOnly) { if (viewportRef.current !== null) setViewport(fitCanvas(viewportRef.current)) }
-          else { props.arrange(canvas.id, treeLayout(measuredNodes)); setViewport({ x: 0, y: 0, scale: 1 }) }
+          if (summaryOnly) { if (viewportRef.current !== null) setViewport(fitCanvas(viewportRef.current), 'smooth') }
+          else { props.arrange(canvas.id, treeLayout(measuredNodes)); setViewport({ x: 0, y: 0, scale: 1 }, 'smooth') }
           setFocus(null)
         }}>{t('arrange')}</Button>
       </>}
@@ -273,7 +343,9 @@ export function CanvasPage(props: PageProps) {
           {canvas === undefined ? t('newCanvas') : t('newNode')}
         </Button>
       </div>}
-      <div className={css.world} data-canvas-world="" style={{ transform: `translate(${viewport.x}px, ${viewport.y}px) scale(${viewport.scale})` }}>
+      <div className={css.world} data-canvas-world="" data-canvas-motion={motion}
+        data-canvas-instant={movement !== null && movement.canvasId === activeId ? '' : undefined}
+        style={{ transform: `translate(${viewport.x}px, ${viewport.y}px) scale(${viewport.scale})` }}>
         <CanvasScene canvasId={canvas?.id} nodes={displayedNodes} sizes={measurements.sizes} appearance={appearance}
           scale={viewport.scale} focused={focus?.sessionId} onMeasure={onMeasure} onMove={onMove}
           onFocus={focusNode} renderSlot={renderSlot} />
@@ -287,13 +359,13 @@ export function CanvasPage(props: PageProps) {
           items={[...ZOOM_LEVELS.toReversed().map(scale => ({ id: String(scale), label: `${scale * 100}%` })),
             { type: 'separator', id: 'fit-separator' }, { id: 'fit', label: t('fitMap') }]}
           selectedId={String(viewport.scale)} onSelect={(id) => {
-            if (id === 'fit') { if (viewportRef.current !== null) setViewport(fitCanvas(viewportRef.current)); setFocus(null) }
+            if (id === 'fit') { if (viewportRef.current !== null) setViewport(fitCanvas(viewportRef.current), 'smooth'); setFocus(null) }
             else zoom(Number(id))
             setZoomMenu(false)
           }} />
         <Button size="sm" aria-label={t('zoomIn')} disabled={viewport.scale >= 5} onClick={() => { zoom(stepZoom(viewport.scale, 1)) }}>+</Button>
         <Button size="sm" onClick={() => { zoom(1) }}>{t('actualSize')}</Button>
-        <Button size="sm" onClick={() => { if (viewportRef.current !== null) setViewport(fitCanvas(viewportRef.current)); setFocus(null) }}>{t('fitMap')}</Button>
+        <Button size="sm" onClick={() => { if (viewportRef.current !== null) setViewport(fitCanvas(viewportRef.current), 'smooth'); setFocus(null) }}>{t('fitMap')}</Button>
       </nav>
     </div>
   </section>

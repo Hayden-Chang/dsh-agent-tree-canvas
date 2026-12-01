@@ -24,7 +24,8 @@
   --dsw-alias-diagram-purple: rgb(178, 155, 206);
 }
 
-.page { display: flex; flex-direction: column; width: 100%; height: 100%; min-height: 0; color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-base); }
+.page { display: flex; flex-direction: column; width: 100%; height: 100%; min-height: 0; color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-base);
+  --canvas-motion: 420ms; --canvas-motion-ease: cubic-bezier(0.22, 0.61, 0.36, 1); }
 .page :global([data-canvas-quote-host]) { position: relative; }
 .page :global([data-canvas-quote-overlay]) { position: absolute; inset: 0; pointer-events: none; overflow: hidden; z-index: 1; }
 .page :global([data-canvas-quote-overlay] > span) { position: absolute; pointer-events: none; border-radius: 2px; }
@@ -43,6 +44,9 @@
 .divider { width: 0.5px; height: 20px; background: var(--dsw-alias-border-l3); }
 .viewport { position: relative; flex: 1; overflow: clip; touch-action: none; background: var(--dsw-alias-diagram-canvas); }
 .world { position: absolute; inset: 0; width: 0; height: 0; transform-origin: 0 0; }
+/* Programmatic navigation glides; gestures stay 1:1 with the pointer. */
+.world[data-canvas-motion="smooth"] { transition: transform 480ms var(--canvas-motion-ease); }
+.world[data-canvas-instant] .card, .world[data-canvas-instant] .edges path { transition: none; }
 .edges { position: absolute; top: 0; left: 0; overflow: visible; pointer-events: none; }
 .tone { --canvas-branch: var(--dsw-alias-diagram-root); }
 .tone[data-tone="red"] { --canvas-branch: var(--dsw-alias-diagram-red); }
@@ -51,9 +55,10 @@
 .tone[data-tone="green"] { --canvas-branch: var(--dsw-alias-diagram-green); }
 .tone[data-tone="blue"] { --canvas-branch: var(--dsw-alias-diagram-blue); }
 .tone[data-tone="purple"] { --canvas-branch: var(--dsw-alias-diagram-purple); }
-.edges path { fill: none; stroke: var(--canvas-branch); stroke-width: 3; stroke-linecap: round; }
+.edges path { fill: none; stroke: var(--canvas-branch); stroke-width: 3; stroke-linecap: round; transition: d var(--canvas-motion) var(--canvas-motion-ease); animation: canvas-edge-in 360ms ease-out both; }
 .edges path[data-node-level="leaf"] { stroke-width: 2; }
-.card { position: absolute; box-sizing: border-box; width: 560px; border: 2px solid var(--canvas-branch); border-radius: var(--dsw-radius-xl); background: var(--dsw-alias-diagram-surface); overflow: hidden; }
+.card { position: absolute; box-sizing: border-box; width: 560px; border: 2px solid var(--canvas-branch); border-radius: var(--dsw-radius-xl); background: var(--dsw-alias-diagram-surface); overflow: hidden;
+  transition: left var(--canvas-motion) var(--canvas-motion-ease), top var(--canvas-motion) var(--canvas-motion-ease); animation: canvas-card-in 260ms var(--canvas-motion-ease) both; }
 .tone[data-node-level="branch"] .card { border-width: 1.5px; border-radius: var(--dsw-radius-lg); }
 .tone[data-node-level="leaf"] .card { border-width: 1px; border-color: color-mix(in srgb, var(--canvas-branch) 65%, var(--dsw-alias-diagram-surface)); border-radius: var(--dsw-radius-md); }
 .card[data-summary-only] { width: max-content; min-width: 160px; max-width: 560px; background: color-mix(in srgb, var(--canvas-branch) 7%, var(--dsw-alias-diagram-surface)); }
@@ -141,3 +146,11 @@
 .summarySelection > [role="presentation"] { flex-direction: row; flex-wrap: wrap; gap: 4px; }
 
 .selectionAnchor { position: absolute; width: 0; height: 0; }
+
+/* New nodes and connectors appear in place instead of popping in. */
+@keyframes canvas-card-in { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
+@keyframes canvas-edge-in { from { opacity: 0; } to { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) {
+  .world[data-canvas-motion="smooth"] { transition: none; }
+  .card, .edges path { transition: none; animation: none; }
+}
